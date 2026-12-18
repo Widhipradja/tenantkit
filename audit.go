@@ -7,7 +7,9 @@ import "gorm.io/gorm"
 // intentionally global).
 func TablesMissingTenantColumn(db *gorm.DB) ([]string, error) {
 	var tables []string
-	err := db.Raw(`
+	// Unscoped: an INFORMATION_SCHEMA schema audit is cross-tenant by nature, not a tenant query.
+	// (gorm copies the setting into the statement that Scan runs.)
+	err := Unscoped(db).Raw(`
 		SELECT t.TABLE_NAME
 		FROM INFORMATION_SCHEMA.TABLES t
 		WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'

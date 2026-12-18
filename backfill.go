@@ -28,7 +28,9 @@ type ChildTable struct {
 // It is idempotent, never overwrites a tenant_id a child already has, and leaves a child alone
 // when its parent has no tenant. Run it at startup after AutoMigrate. MySQL only.
 func BackfillFromParent(db *gorm.DB, tables []ChildTable) error {
-	m := db.Migrator()
+	// Unscoped: schema work across tenants. The migrator's own Raw/Exec statements inherit the mark
+	// (gorm copies statement settings), so they add no raw records either.
+	m := Unscoped(db).Migrator()
 	for _, t := range tables {
 		if !m.HasColumn(t.Model, ColumnName) {
 			if err := m.AddColumn(t.Model, ColumnName); err != nil {
@@ -44,7 +46,9 @@ func BackfillFromParent(db *gorm.DB, tables []ChildTable) error {
 			"UPDATE %s c JOIN %s p ON %s SET c.%[4]s = p.%[4]s "+
 				"WHERE (c.%[4]s IS NULL OR c.%[4]s = '') AND p.%[4]s IS NOT NULL AND p.%[4]s <> ''",
 			t.Table, t.Parent, t.On, ColumnName)
-		if err := db.Exec(sql).Error; err != nil {
+		// Unscoped: the backfill is legitimate cross-tenant migration work (it copies each parent's
+		// tenant_id into its children), so it must not show up as an unscoped raw statement.
+		if err := Unscoped(db).Exec(sql).Error; err != nil {
 			return fmt.Errorf("tenantkit: backfill %s.%s from %s: %w", t.Table, ColumnName, t.Parent, err)
 		}
 	}

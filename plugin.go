@@ -55,6 +55,14 @@ func Register(db *gorm.DB, mode Mode) error {
 	if err := cb.Query().Before("gorm:query").Register("tenantkit:query", p.read); err != nil {
 		return err
 	}
+	// Scan, Row and Rows run the Row callbacks, not Query (gorm finisher_api.go).
+	if err := cb.Row().Before("gorm:row").Register("tenantkit:row", p.row); err != nil {
+		return err
+	}
+	// Exec is the only finisher that runs the Raw callbacks; Raw() itself only builds SQL.
+	if err := cb.Raw().Before("gorm:raw").Register("tenantkit:raw", p.raw); err != nil {
+		return err
+	}
 	if err := cb.Update().Before("gorm:update").Register("tenantkit:update", p.write); err != nil {
 		return err
 	}
@@ -92,6 +100,54 @@ func (p *plugin) read(db *gorm.DB) {
 	p.scopeStatement(db, "query", true)
 }
 
+// row handles Scan, Row and Rows. Hand-written SQL (Raw(...).Scan) is never rewritten by GORM's
+// row callback, so it is only noted, like Exec; everything else is treated exactly like a query.
+func (p *plugin) row(db *gorm.DB) {
+	if db.Error != nil || skipped(db) {
+		return
+	}
+	if db.Statement.SQL.Len() > 0 {
+		p.noteRaw(db, "raw")
+		return
+	}
+	// Row() cannot carry an error: gorm hands back a nil *sql.Row if the statement has one, and
+	// the caller's Scan would then panic. So an unscoped Row() in ModeOn fails closed instead, with
+	// a condition that matches nothing (the caller gets sql.ErrNoRows).
+	if p.mode == ModeOn && isRowFinisher(db) && tenantField(db) != nil {
+		if _, scoped := scopeTenant(db); !scoped && !hasTenantCondition(db.Statement.Clauses) {
+			p.record(db, "query", ErrTenantRequired)
+			db.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1 = 0"}}})
+			return
+		}
+	}
+	p.read(db)
+}
+
+// isRowFinisher reports whether the statement came from Row(). gorm's Row() sets "rows" to false
+// and Rows() (which Scan uses too) sets it to true (finisher_api.go).
+func isRowFinisher(db *gorm.DB) bool {
+	v, ok := db.Get("rows")
+	b, _ := v.(bool)
+	return ok && !b
+}
+
+// raw handles Exec. It never changes the SQL and never fails a statement: raw SQL cannot be
+// scoped safely, so it is only recorded (once per call site) for a reviewer.
+func (p *plugin) raw(db *gorm.DB) {
+	if db.Error != nil || skipped(db) {
+		return
+	}
+	p.noteRaw(db, "exec")
+}
+
+// noteRaw logs the kind and call site only; never the SQL text or its variables (personal data).
+func (p *plugin) noteRaw(db *gorm.DB, op string) {
+	site := callSite()
+	if _, dup := p.seen.LoadOrStore(op+"|"+site, struct{}{}); !dup {
+		log.Printf("[tenantkit] mode=%s raw SQL is not tenant-scoped: %s (at %s)", p.mode, op, site)
+	}
+}
+
 // write handles update and delete. A statement with no condition at all is left alone so GORM
 // still rejects it (ErrMissingWhereClause) instead of us turning it into "whole tenant".
 func (p *plugin) write(db *gorm.DB) {
@@ -108,7 +164,11 @@ func (p *plugin) write(db *gorm.DB) {
 func (p *plugin) scopeStatement(db *gorm.DB, op string, injectable bool) {
 	if tenant, ok := scopeTenant(db); ok {
 		if p.mode == ModeOn && injectable {
-			db.Statement.AddClause(clause.Where{Exprs: []clause.Expression{tenantCondition(tenant)}})
+			cond := tenantCondition(tenant)
+			// a statement object reused for a second finisher must not get the predicate twice
+			if !hasExpr(db.Statement.Clauses, cond) {
+				db.Statement.AddClause(clause.Where{Exprs: []clause.Expression{cond}})
+			}
 		}
 		return
 	}
@@ -150,6 +210,14 @@ func (p *plugin) create(db *gorm.DB) {
 
 // violation logs (once per call site) and, in ModeOn, fails the statement.
 func (p *plugin) violation(db *gorm.DB, op string, err error) {
+	p.record(db, op, err)
+	if p.mode == ModeOn {
+		db.AddError(err)
+	}
+}
+
+// record logs a violation once per call site, without touching the statement.
+func (p *plugin) record(db *gorm.DB, op string, err error) {
 	site := callSite()
 	model := ""
 	if db.Statement.Schema != nil {
@@ -158,9 +226,6 @@ func (p *plugin) violation(db *gorm.DB, op string, err error) {
 	key := op + "|" + model + "|" + site + "|" + err.Error()
 	if _, dup := p.seen.LoadOrStore(key, struct{}{}); !dup {
 		log.Printf("[tenantkit] mode=%s %s on %s: %v (at %s)", p.mode, op, model, err, site)
-	}
-	if p.mode == ModeOn {
-		db.AddError(err)
 	}
 }
 
@@ -204,6 +269,24 @@ func hasPrimaryKeyValue(db *gorm.DB) bool {
 	case reflect.Struct:
 		_, zero := s.Schema.PrioritizedPrimaryField.ValueOf(s.Context, rv)
 		return !zero
+	}
+	return false
+}
+
+// hasExpr reports whether the WHERE clause already holds exactly this expression.
+func hasExpr(clauses map[string]clause.Clause, want clause.Expression) bool {
+	c, ok := clauses["WHERE"]
+	if !ok {
+		return false
+	}
+	where, ok := c.Expression.(clause.Where)
+	if !ok {
+		return false
+	}
+	for _, e := range where.Exprs {
+		if reflect.DeepEqual(e, want) {
+			return true
+		}
 	}
 	return false
 }

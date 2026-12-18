@@ -1,9 +1,13 @@
 package tenantkit_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"log"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/Widhipradja/tenantkit"
@@ -287,5 +291,296 @@ func TestBackfillFromParent(t *testing.T) {
 	db.Raw("SELECT tenant_id FROM note_lines WHERE invoice_id = 1").Scan(&kept)
 	if kept != "KEEP" {
 		t.Errorf("backfill overwrote an existing tenant_id: %q", kept)
+	}
+}
+
+// captureLog collects the standard logger's output for the rest of the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
+}
+
+type joinedRow struct {
+	Name  string
+	Label string
+}
+
+func TestRowCallbacksModeOn(t *testing.T) {
+	db := open(t, tenantkit.ModeOn)
+
+	t.Run("Scan with Model and Scope sees only its tenant", func(t *testing.T) {
+		var rows []Invoice
+		if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).Scan(&rows).Error; err != nil || len(rows) != 2 {
+			t.Fatalf("rows=%v err=%v", names(rows), err)
+		}
+		var ns []string
+		if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(B)).Select("name").Where("name <> ?", "none").Scan(&ns).Error; err != nil || len(ns) != 1 || ns[0] != "b1" {
+			t.Fatalf("B names=%v err=%v", ns, err)
+		}
+	})
+	t.Run("injected predicate is qualified and appears once", func(t *testing.T) {
+		var rows []Invoice
+		stmt := db.ToSQL(func(tx *gorm.DB) *gorm.DB {
+			return tx.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).Scan(&rows)
+		})
+		if n := strings.Count(stmt, "`invoices`.`tenant_id`"); n != 1 {
+			t.Fatalf("want one qualified predicate, got %d in %s", n, stmt)
+		}
+	})
+	t.Run("Rows is scoped", func(t *testing.T) {
+		rows, err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).Select("name").Rows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if n != 2 {
+			t.Fatalf("A rows=%d", n)
+		}
+	})
+	t.Run("Row is scoped", func(t *testing.T) {
+		var n int
+		if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).Select("count(*)").Row().Scan(&n); err != nil || n != 2 {
+			t.Fatalf("A count=%d err=%v", n, err)
+		}
+		if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(B)).Select("count(*)").Row().Scan(&n); err != nil || n != 1 {
+			t.Fatalf("B count=%d err=%v", n, err)
+		}
+		var name string
+		if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(B)).Select("name").Row().Scan(&name); err != nil || name != "b1" {
+			t.Fatalf("B row name=%q err=%v", name, err)
+		}
+	})
+	t.Run("Scan with Joins is scoped and not ambiguous", func(t *testing.T) {
+		var res []joinedRow
+		err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).
+			Joins("JOIN lines ON lines.invoice_id = invoices.id").
+			Select("invoices.name AS name, lines.label AS label").
+			Where("lines.label <> ?", "").Scan(&res).Error
+		if err != nil || len(res) != 2 {
+			t.Fatalf("A joined=%+v err=%v", res, err)
+		}
+		res = nil
+		err = db.Model(&Invoice{}).Scopes(tenantkit.Scope(B)).
+			Joins("LEFT JOIN lines ON lines.invoice_id = invoices.id").
+			Select("invoices.name AS name, COALESCE(lines.label, '') AS label").Scan(&res).Error
+		if err != nil || len(res) != 1 || res[0].Name != "b1" {
+			t.Fatalf("B joined=%+v err=%v", res, err)
+		}
+	})
+	t.Run("hand-written tenant condition counts as scoped", func(t *testing.T) {
+		var rows []Invoice
+		if err := db.Model(&Invoice{}).Where("tenant_id = ?", A).Scan(&rows).Error; err != nil || len(rows) != 2 {
+			t.Fatalf("rows=%v err=%v", names(rows), err)
+		}
+	})
+	t.Run("context tenant is injected", func(t *testing.T) {
+		var rows []Invoice
+		ctx := tenantkit.WithTenant(context.Background(), B)
+		if err := db.WithContext(ctx).Model(&Invoice{}).Scan(&rows).Error; err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%v err=%v", names(rows), err)
+		}
+	})
+	t.Run("Unscoped and ViaParent are not filtered", func(t *testing.T) {
+		var rows []Invoice
+		if err := tenantkit.Unscoped(db).Model(&Invoice{}).Scan(&rows).Error; err != nil || len(rows) != 6 {
+			t.Fatalf("unscoped rows=%d err=%v", len(rows), err)
+		}
+		var lines []Line
+		if err := tenantkit.ViaParent(db).Model(&Line{}).Where("invoice_id = ?", 1).Scan(&lines).Error; err != nil || len(lines) != 2 {
+			t.Fatalf("via parent lines=%d err=%v", len(lines), err)
+		}
+	})
+	t.Run("no scope on a tenant model is rejected", func(t *testing.T) {
+		var rows []Invoice
+		if err := db.Model(&Invoice{}).Scan(&rows).Error; !errors.Is(err, tenantkit.ErrTenantRequired) {
+			t.Fatalf("Scan err=%v", err)
+		}
+		if _, err := db.Model(&Invoice{}).Rows(); !errors.Is(err, tenantkit.ErrTenantRequired) {
+			t.Fatalf("Rows err=%v", err)
+		}
+	})
+	t.Run("model without tenant_id is untouched", func(t *testing.T) {
+		var g []Global
+		if err := db.Model(&Global{}).Scan(&g).Error; err != nil || len(g) != 1 {
+			t.Fatalf("g=%v err=%v", g, err)
+		}
+	})
+	t.Run("Table without Model is not changed", func(t *testing.T) {
+		var ns []string
+		if err := db.Table("invoices").Select("name").Scan(&ns).Error; err != nil || len(ns) != 6 {
+			t.Fatalf("names=%v err=%v", ns, err)
+		}
+		ns = nil
+		if err := db.Table("invoices").Scopes(tenantkit.Scope(A)).Select("name").Scan(&ns).Error; err != nil || len(ns) != 6 {
+			t.Fatalf("scoped Table must not be rewritten: names=%v err=%v", ns, err)
+		}
+	})
+}
+
+func TestRowWithoutScopeFailsClosed(t *testing.T) {
+	db := open(t, tenantkit.ModeOn)
+	buf := captureLog(t)
+
+	// Row() cannot carry an error (gorm returns a nil *sql.Row for one), so it must not panic.
+	var name string
+	row := db.Model(&Invoice{}).Select("name").Row()
+	if row == nil {
+		t.Fatal("Row() returned nil: the caller's Scan would panic")
+	}
+	if err := row.Scan(&name); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("name=%q err=%v, want sql.ErrNoRows", name, err)
+	}
+	if !strings.Contains(buf.String(), "[tenantkit] mode=on query on Invoice") {
+		t.Fatalf("violation not logged: %q", buf.String())
+	}
+	// the same finisher with a scope still returns that tenant's row
+	if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(B)).Select("name").Row().Scan(&name); err != nil || name != "b1" {
+		t.Fatalf("scoped Row name=%q err=%v", name, err)
+	}
+	// Rows() and Scan keep returning ErrTenantRequired
+	if _, err := db.Model(&Invoice{}).Rows(); !errors.Is(err, tenantkit.ErrTenantRequired) {
+		t.Fatalf("Rows err=%v", err)
+	}
+	var ns []string
+	if err := db.Model(&Invoice{}).Select("name").Scan(&ns).Error; !errors.Is(err, tenantkit.ErrTenantRequired) {
+		t.Fatalf("Scan err=%v", err)
+	}
+	// a hand-written tenant condition, Unscoped and a model without tenant_id are not closed
+	if err := db.Model(&Invoice{}).Select("name").Where("tenant_id = ?", B).Row().Scan(&name); err != nil || name != "b1" {
+		t.Fatalf("manual condition name=%q err=%v", name, err)
+	}
+	if err := tenantkit.Unscoped(db).Model(&Invoice{}).Select("name").Row().Scan(&name); err != nil {
+		t.Fatalf("Unscoped Row err=%v", err)
+	}
+	var g string
+	if err := db.Model(&Global{}).Select("name").Row().Scan(&g); err != nil || g != "g" {
+		t.Fatalf("Global Row g=%q err=%v", g, err)
+	}
+}
+
+func TestRowCallbacksModeLog(t *testing.T) {
+	db := open(t, tenantkit.ModeLog)
+	buf := captureLog(t)
+
+	var rows []Invoice
+	if err := db.Model(&Invoice{}).Scan(&rows).Error; err != nil || len(rows) != 6 {
+		t.Fatalf("log mode must not fail or filter: rows=%d err=%v", len(rows), err)
+	}
+	if !strings.Contains(buf.String(), "[tenantkit] mode=log query on Invoice") {
+		t.Fatalf("violation not logged: %q", buf.String())
+	}
+	rows = nil
+	if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).Scan(&rows).Error; err != nil || len(rows) != 6 {
+		t.Fatalf("log mode must not inject: rows=%d err=%v", len(rows), err)
+	}
+	// Row() in log mode is left alone too: it still finds a row
+	var name string
+	if err := db.Model(&Invoice{}).Select("name").Row().Scan(&name); err != nil || name == "" {
+		t.Fatalf("log mode Row must not fail closed: name=%q err=%v", name, err)
+	}
+}
+
+func TestRawAndExecAreOnlyRecorded(t *testing.T) {
+	db := open(t, tenantkit.ModeOn)
+	buf := captureLog(t)
+	const marker = "pii-value-123"
+
+	// Raw SQL is returned untouched and never fails, even for a tenant model with no scope.
+	var ns []string
+	if err := db.Raw("SELECT name FROM invoices").Scan(&ns).Error; err != nil || len(ns) != 6 {
+		t.Fatalf("Raw Scan names=%v err=%v", ns, err)
+	}
+	ns = nil
+	if err := db.Model(&Invoice{}).Raw("SELECT name FROM invoices WHERE name <> ?", marker).Scan(&ns).Error; err != nil || len(ns) != 6 {
+		t.Fatalf("Model+Raw Scan names=%v err=%v", ns, err)
+	}
+	// Exec reaches another tenant's row: nothing is injected.
+	res := db.Exec("UPDATE invoices SET name = ? WHERE id = ?", marker, 3)
+	if res.Error != nil || res.RowsAffected != 1 {
+		t.Fatalf("Exec rows=%d err=%v", res.RowsAffected, res.Error)
+	}
+	var got string
+	if err := tenantkit.Unscoped(db).Raw("SELECT name FROM invoices WHERE id = 3").Scan(&got).Error; err != nil || got != marker {
+		t.Fatalf("Exec was altered: name=%q err=%v", got, err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "[tenantkit] mode=on raw SQL is not tenant-scoped: exec") ||
+		!strings.Contains(out, "[tenantkit] mode=on raw SQL is not tenant-scoped: raw") {
+		t.Fatalf("raw/exec not recorded: %q", out)
+	}
+	if strings.Contains(out, marker) || strings.Contains(out, "UPDATE") || strings.Contains(out, "SELECT") {
+		t.Fatalf("log leaks SQL or values: %q", out)
+	}
+
+	t.Run("recorded once per call site", func(t *testing.T) {
+		buf.Reset()
+		for i := 0; i < 3; i++ {
+			db.Exec("UPDATE invoices SET name = name WHERE id = 1")
+		}
+		if n := strings.Count(buf.String(), "raw SQL is not tenant-scoped: exec"); n != 1 {
+			t.Fatalf("logged %d times: %q", n, buf.String())
+		}
+	})
+	t.Run("Unscoped and ViaParent are not recorded", func(t *testing.T) {
+		buf.Reset()
+		tenantkit.Unscoped(db).Exec("UPDATE invoices SET name = name WHERE id = 1")
+		tenantkit.ViaParent(db).Raw("SELECT name FROM invoices").Scan(&ns)
+		if buf.Len() != 0 {
+			t.Fatalf("unexpected log: %q", buf.String())
+		}
+	})
+}
+
+func TestAuditAndBackfillAddNoRawRecords(t *testing.T) {
+	db := open(t, tenantkit.ModeOn)
+	un := tenantkit.Unscoped(db)
+	if err := un.Migrator().DropTable(&NoteLine{}); err != nil {
+		t.Fatal(err)
+	}
+	un.Exec("CREATE TABLE note_lines (id INT AUTO_INCREMENT PRIMARY KEY, invoice_id INT)")
+	un.Exec("INSERT INTO note_lines (invoice_id) VALUES (1), (3)")
+	buf := captureLog(t)
+
+	specs := []tenantkit.ChildTable{{Table: "note_lines", Parent: "invoices", On: "p.id = c.invoice_id", Model: &NoteLine{}}}
+	if err := tenantkit.BackfillFromParent(db, specs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tenantkit.TablesMissingTenantColumn(db); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "raw SQL is not tenant-scoped") {
+		t.Fatalf("audit/backfill produced raw records: %q", buf.String())
+	}
+}
+
+func TestRegisterTwiceIsHarmless(t *testing.T) {
+	db := open(t, tenantkit.ModeOn)
+	// gorm only warns about a duplicated callback name (and runs the latest one); it neither errors
+	// nor panics, so a second Register must succeed and enforcement must stay correct.
+	if err := tenantkit.Register(db, tenantkit.ModeOn); err != nil {
+		t.Fatalf("second Register: %v", err)
+	}
+	var rows []Invoice
+	if err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).Scan(&rows).Error; err != nil || len(rows) != 2 {
+		t.Fatalf("scoped Scan rows=%v err=%v", names(rows), err)
+	}
+	if err := db.Model(&Invoice{}).Scan(&rows).Error; !errors.Is(err, tenantkit.ErrTenantRequired) {
+		t.Fatalf("unscoped Scan err=%v", err)
+	}
+}
+
+func TestModeOffRegistersNoRowOrRawCallbacks(t *testing.T) {
+	db := open(t, tenantkit.ModeOff)
+	if db.Callback().Row().Get("tenantkit:row") != nil || db.Callback().Raw().Get("tenantkit:raw") != nil {
+		t.Fatal("off mode registered a row/raw callback")
 	}
 }
