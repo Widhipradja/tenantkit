@@ -386,16 +386,16 @@ func TestRowCallbacksModeOn(t *testing.T) {
 	t.Run("Scan with Joins is scoped and not ambiguous", func(t *testing.T) {
 		var res []joinedRow
 		err := db.Model(&Invoice{}).Scopes(tenantkit.Scope(A)).
-			Joins("JOIN lines ON lines.invoice_id = invoices.id").
-			Select("invoices.name AS name, lines.label AS label").
-			Where("lines.label <> ?", "").Scan(&res).Error
+			Joins("JOIN `lines` ON `lines`.invoice_id = invoices.id").
+			Select("invoices.name AS name, `lines`.label AS label").
+			Where("`lines`.label <> ?", "").Scan(&res).Error
 		if err != nil || len(res) != 2 {
 			t.Fatalf("A joined=%+v err=%v", res, err)
 		}
 		res = nil
 		err = db.Model(&Invoice{}).Scopes(tenantkit.Scope(B)).
-			Joins("LEFT JOIN lines ON lines.invoice_id = invoices.id").
-			Select("invoices.name AS name, COALESCE(lines.label, '') AS label").Scan(&res).Error
+			Joins("LEFT JOIN `lines` ON `lines`.invoice_id = invoices.id").
+			Select("invoices.name AS name, COALESCE(`lines`.label, '') AS label").Scan(&res).Error
 		if err != nil || len(res) != 1 || res[0].Name != "b1" {
 			t.Fatalf("B joined=%+v err=%v", res, err)
 		}
