@@ -48,4 +48,4 @@ and call site only, never the SQL or its values). Mark intentional cases with `U
 to silence it. Limit: `Raw(...).Find/First` go through the query callback, so they are neither
 rewritten nor recorded as raw.
 
-Tests need a MySQL: `TEST_DB_HOST=127.0.0.1 TEST_DB_PORT=<port> go test ./...` (user root/pw, db `tk`).
+Tests need a MySQL: `TEST_DB_HOST=127.0.0.1 TEST_DB_PORT=<port> TEST_DB_USER=<non-root user> TEST_DB_PASS=<password> TEST_DB_NAME=tk go test ./...`. The database must be `tk` or `tk_test` and the user must not be root (the tests drop and recreate tables); the three variables are set together. With only `TEST_DB_HOST`/`TEST_DB_PORT` set, the old local default is kept for compatibility.

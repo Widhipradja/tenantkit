@@ -46,10 +46,35 @@ func open(t *testing.T, mode tenantkit.Mode) *gorm.DB {
 	if host == "" {
 		t.Skip("TEST_DB_HOST not set")
 	}
-	dsn := "root:pw@tcp(" + host + ":" + os.Getenv("TEST_DB_PORT") + ")/tk?charset=utf8mb4&parseTime=True"
+	user, pass, name := os.Getenv("TEST_DB_USER"), os.Getenv("TEST_DB_PASS"), os.Getenv("TEST_DB_NAME")
+	if user == "" && pass == "" && name == "" {
+		// Backward compatibility only: the old fixed login, allowed when none of the three is set.
+		// The Kualifikasi environment sets all three and uses a non-root user.
+		user, pass, name = "root", "pw", "tk"
+	} else {
+		if user == "" || pass == "" || name == "" {
+			t.Fatal("TEST_DB_USER, TEST_DB_PASS and TEST_DB_NAME must be set together")
+		}
+		if strings.EqualFold(user, "root") {
+			t.Fatal("TEST_DB_USER must not be root: the tests drop and recreate tables")
+		}
+		if name != "tk" && name != "tk_test" {
+			t.Fatal("TEST_DB_NAME must be tk or tk_test: the tests drop and recreate tables")
+		}
+		// the values are put into a DSN string, so characters that would change its structure are refused
+		if strings.ContainsAny(user, ":@/?") || strings.ContainsAny(pass, "/?") {
+			t.Fatal("TEST_DB_USER/TEST_DB_PASS contain a character this test helper cannot place in a DSN")
+		}
+	}
+	dsn := user + ":" + pass + "@tcp(" + host + ":" + os.Getenv("TEST_DB_PORT") + ")/" + name + "?charset=utf8mb4&parseTime=True"
 	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{SkipDefaultTransaction: true, Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		t.Fatal(err)
+		// never print the DSN; scrub the password in case the driver echoes it
+		msg := err.Error()
+		if pass != "" {
+			msg = strings.ReplaceAll(msg, pass, "***")
+		}
+		t.Fatalf("cannot connect to the test database (TEST_DB_HOST/PORT/USER/NAME): %s", msg)
 	}
 	if err := db.Migrator().DropTable(&Line{}, &Invoice{}, &Global{}); err != nil {
 		t.Fatal(err)
